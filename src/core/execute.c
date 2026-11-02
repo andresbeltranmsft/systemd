@@ -67,6 +67,9 @@
 #include "utmp-wtmp.h"
 #include "vpick.h"
 
+//ANDRES
+#include "fscrypt-util.h"
+
 const char* exec_context_tty_path(const ExecContext *context) {
         assert(context);
 
@@ -1809,6 +1812,43 @@ void exec_context_revert_tty(ExecContext *c, sd_id128_t invocation_id) {
         r = fchmod_and_chown(fd, TTY_MODE, 0, TTY_GID);
         if (r < 0)
                 log_warning_errno(r, "Failed to reset TTY ownership/access mode of %s to " UID_FMT ":" GID_FMT ", ignoring: %m", path, (uid_t) 0, (gid_t) TTY_GID);
+}
+
+int exec_context_fscrypt_flush_keyring(ExecContext *c, char **prefix) {
+        int r;
+
+        assert(c);
+        assert(prefix);
+
+        for (ExecDirectoryType type = 0; type < _EXEC_DIRECTORY_TYPE_MAX; type++) {
+                FOREACH_ARRAY(i, c->directories[type].items, c->directories[type].n_items) {
+                        _cleanup_free_ char *target_dir = NULL;
+                        if (exec_directory_is_private(c, type))
+                                target_dir = path_join(prefix[type], "private", i->path);
+                        else
+                                target_dir = path_join(prefix[type], i->path);
+                        if (!target_dir)
+                                return -ENOMEM;
+
+                        _cleanup_close_ int fd = open(target_dir, O_RDONLY|O_CLOEXEC|O_DIRECTORY|O_NOFOLLOW);
+                        if (fd < 0)
+                                return log_debug_errno(errno, "ANDRES Failed to open %s: %m", target_dir);
+
+                        struct fscrypt_key_specifier spec;
+
+                        r = fscrypt_policy_get(fd, &spec);
+                        if (r == 2) {
+                                r = fscrypt_v2_ioctl_remove(fd, spec.u.identifier);
+                                return r < 0 ? r : 0;
+                        }
+                        if (r < 0 && !IN_SET(r, -ENODATA, -ENOLINK))
+                                log_debug_errno(r, "ANDRES Failed to read fscrypt policy of %s, falling back to v1 keyring walk: %m", target_dir);
+                        }
+
+                        //TODO fork cleanup for v1
+        }
+
+        return 0;
 }
 
 int exec_context_get_clean_directories(

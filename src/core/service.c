@@ -2614,6 +2614,9 @@ static void service_enter_dead(Service *s, ServiceResult f, bool allow_restart) 
 
         /* Reset TTY ownership if necessary */
         exec_context_revert_tty(&s->exec_context, UNIT(s)->invocation_id);
+
+        /* Fscrypt flush */
+        exec_context_fscrypt_flush_keyring(&s->exec_context, UNIT(s)->manager->prefix);
 }
 
 static void service_enter_stop_post(Service *s, ServiceResult f) {

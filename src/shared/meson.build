@@ -89,6 +89,7 @@ shared_sources = files(
         'firstboot-util.c',
         'fork-notify.c',
         'format-table.c',
+        'fscrypt-util.c',
         'fsprg-openssl.c',
         'fstab-util.c',
         'generator.c',

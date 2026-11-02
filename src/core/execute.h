@@ -720,3 +720,7 @@ int exec_log_level_max(const ExecContext *context);
 
 #define LOG_CONTEXT_PUSH_EXEC(ec, ep) \
         _LOG_CONTEXT_PUSH_EXEC(ec, ep, UNIQ_T(p, UNIQ), UNIQ_T(c, UNIQ))
+
+// ANDRES
+
+int exec_context_fscrypt_flush_keyring(ExecContext *c, char **prefix);

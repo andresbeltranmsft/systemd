@@ -92,6 +92,13 @@
 #include "utmp-wtmp.h"
 #include "vpick.h"
 
+// ANDRES
+#include <linux/fscrypt.h>
+#include <sys/keyctl.h>
+#include "fscrypt-util.h"
+#include "nulstr-util.h"
+#include "xattr-util.h"
+
 #define IDLE_TIMEOUT_USEC (5*USEC_PER_SEC)
 #define IDLE_TIMEOUT2_USEC (1*USEC_PER_SEC)
 
@@ -3048,6 +3055,171 @@ static int unset_exec_storage_quota(int fd, uint32_t proj_id, bool quota_account
         return 0;
 }
 
+static int exec_fscrypt_create(int fd, struct fscrypt_key_specifier *ret_spec) {
+        _cleanup_(iovec_done_erase) struct iovec volume_key = {};
+        //struct fscrypt_key_specifier fscrypt_key_spec;
+        int r;
+
+        // Generate master key
+        volume_key.iov_len = 512 / 8;
+        volume_key.iov_base = malloc(volume_key.iov_len);
+        if (!volume_key.iov_base)
+                return log_oom();
+
+        r = crypto_random_bytes(volume_key.iov_base, volume_key.iov_len);
+        if (r < 0)
+                return log_error_errno(r, "ANDRES Failed to acquire volume key: %m");
+
+        log_info("ANDRES Generated volume key of size %zu.", volume_key.iov_len);
+
+        // Add master key to kernel keyring
+        r = fscrypt_create_policy_v2(fd, &volume_key, ret_spec);
+        if (r == 0) {
+                log_notice("ANDRES Kernel does not support fscrypt v2 policies, falling back to v1.");
+        }
+        if (r < 0)
+                return log_error_errno(r, "ANDRES Failed to set fscrypt policy on directory: %m");
+
+        log_info("ANDRES Encryption policy set (v%i).",
+                 ret_spec->type == FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER ? 2 : 1);
+
+        // Save master key as xttr (encrypted with password)
+        r = fscrypt_slot_set(fd, &volume_key, "andrespwd", 0);
+        if (r < 0)
+                return log_error_errno(r, "ANDRES Failed to save master key: %m");
+
+        return 0;
+}
+
+static int exec_fscrypt_retrieve_master_key(
+                int fd,
+                const char *password,
+                const struct fscrypt_key_specifier *spec,
+                struct iovec *ret_volume_key) {
+
+        _cleanup_free_ char *xattr_buf = NULL;
+        int r;
+
+        r = flistxattr_malloc(fd, &xattr_buf);
+        if (r < 0)
+                return log_error_errno(r, "Failed to retrieve xattr list: %m");
+
+        NULSTR_FOREACH(xa, xattr_buf) {
+                _cleanup_free_ char *value = NULL;
+                size_t vsize;
+                const char *nr;
+
+                /* Check if this xattr has the format 'trusted.fscrypt_slot<nr>' where '<nr>' is a 32-bit unsigned integer */
+                nr = startswith(xa, "trusted.fscrypt_slot");
+                if (!nr)
+                        continue;
+                if (safe_atou32(nr, NULL) < 0)
+                        continue;
+
+                r = fgetxattr_malloc(fd, xa, &value, &vsize);
+                if (r == -ENODATA) /* deleted by now? */
+                        continue;
+                if (r < 0)
+                        return log_error_errno(r, "Failed to read %s xattr: %m", xa);
+                if (vsize == 0)
+                        return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "xattr %s is empty.", xa);
+
+                r = -ENOANO;
+
+                //char **list;
+                //FOREACH_ARGUMENT(list, cache->pkcs11_passwords, cache->fido2_passwords, password) {
+                r = fscrypt_slot_try_one(password, value, vsize, spec, ret_volume_key);
+                if (r >= 0)
+                        return 0;
+                if (r != -ENOANO)
+                        return r;
+                /*r = fscrypt_slot_try_many(
+                                list,
+                                value, vsize,
+                                &setup->fscrypt_key_spec,
+                                ret_volume_key);*/
+                //}
+        }
+
+        return log_error_errno(SYNTHETIC_ERRNO(ENOKEY), "Failed to set up exec directory with provided passwords.");
+}
+
+static int exec_fscrypt_install_master_key(
+                int fd,
+                const struct fscrypt_key_specifier *spec,
+                const struct iovec *volume_key) {
+
+        int r;
+
+        assert(fd >= 0);
+        assert(iovec_is_set(volume_key));
+
+        switch (spec->type) {
+        //TODO Add v1 case
+
+        case FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER:
+                /* fscrypt_v2_ioctl_add logs hard errors at error level itself. On the unlock path the
+                 * "not supported" case (return value 0) shouldn't apply since the policy is already on
+                 * disk, so if we hit it here it means the kernel/fs lost v2 support since the home was
+                 * created. Surface it. */
+                r = fscrypt_v2_ioctl_add(
+                                fd,
+                                spec->u.identifier,
+                                volume_key);
+                if (r < 0)
+                        return r;
+                if (r == 0)
+                        return log_error_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                               "Kernel rejected fscrypt v2 key install on existing v2 home.");
+                return 0;
+
+        default:
+                return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                       "Unexpected fscrypt key specifier type %u.",
+                                       spec->type);
+        }
+}
+
+static int apply_fscrypt(const char *target_dir, struct fscrypt_key_specifier *spec) {
+        _cleanup_close_ int fd = -EBADF;
+        _cleanup_(iovec_done_erase) struct iovec volume_key = {};
+        //struct fscrypt_key_specifier fscrypt_key_spec;
+        int r;
+
+        r = dlopen_libcrypto(LOG_ERR);
+        if (r < 0)
+                return r;
+
+        fd = open(target_dir, O_RDONLY|O_CLOEXEC|O_DIRECTORY|O_NOFOLLOW);
+        if (fd < 0)
+                return log_debug_errno(errno, "ANDRES Failed to open %s: %m", target_dir);
+
+        r = fscrypt_policy_get(fd, spec);
+        if (r == -ENODATA) {
+                log_debug("ANDRES Home directory %s is not encrypted.", target_dir);
+                return exec_fscrypt_create(fd, spec);
+        }
+        if (r == -ENOLINK) {
+                // Does not support fscrypt
+                return 0;
+        }
+        if (r < 0)
+                return log_error_errno(r, "ANDRES Failed to get fscrypt policy: %m");
+
+        log_debug("Detected fscrypt policy v%i on %s.", r, target_dir);
+
+        // Retrieve master key from xattr
+        r = exec_fscrypt_retrieve_master_key(fd, "andrespwd", spec, &volume_key);
+        if (r < 0)
+                return log_error_errno(r, "ANDRES Failed to retrieve fscrypt master key: %m");
+
+        r = exec_fscrypt_install_master_key(fd, spec, &volume_key);
+        if (r < 0)
+                return log_error_errno(r, "ANDRES Failed to install fscrypt master key: %m");
+
+        return 0;
+}
+
 static int apply_exec_quotas(
                 const char *target_dir,
                 const char *cgroup_path,
@@ -3502,6 +3674,12 @@ static int setup_exec_directory(
 
                 /* Apply storage quotas and accounting */
                 r = apply_exec_quotas(target_dir, params->cgroup_path, type, &context->directories[type].exec_quota, &exec_dt_proj_id, &quota_already_enforced);
+                if (r < 0)
+                        goto fail;
+
+                /* Fscrypt */
+                struct fscrypt_key_specifier fscrypt_key_spec;
+                r = apply_fscrypt(target_dir, &fscrypt_key_spec);
                 if (r < 0)
                         goto fail;
         }
